@@ -221,5 +221,11 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
-data/
-.env
+
+# ===== Project-specific =====
+data/**
+!data/**/
+!data/**/.gitkeep
+*.duckdb
+*.duckdb.wal
+.DS_Store
