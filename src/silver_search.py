@@ -1,0 +1,134 @@
+"""Silver layer cho log_search: làm sạch event và gộp burst.
+
+Chạy từ thư mục gốc repo:  python src/silver_search.py
+"""
+import os
+from pathlib import Path
+
+import duckdb
+
+# ── Biểu thức SQL dùng chung ─────────────────────────────────────────
+ARABIC = "٠١٢٣٤٥٦٧٨٩"
+PERSIAN = "۰۱۲۳۴۵۶۷۸۹"
+BENGALI = "০১২৩৪৫৬৭৮৯"
+TO_ASCII = f"translate(datetime, '{ARABIC + PERSIAN + BENGALI}', '{'0123456789' * 3}')"
+TS_CLEAN = f"replace(replace(upper({TO_ASCII}), ' SA', ' AM'), ' CH', ' PM')"
+TS_PARSE = f"try_strptime({TS_CLEAN}, ['%Y-%m-%d %H:%M:%S.%f', '%Y-%m-%d %I:%M:%S.%f %p'])"
+
+KW_NORM = "regexp_replace(trim(lower(nfc_normalize(keyword))), '\\s+', ' ', 'g')"
+KW_KEY = (
+    "trim(regexp_replace(regexp_replace("
+    "replace(strip_accents(keyword_norm), 'đ', 'd'), "
+    "'[[:punct:]]', ' ', 'g'), '\\s+', ' ', 'g'))"
+)
+
+UI_NOISE = ["tim kiem bang giong noi"]
+
+# (nhãn in ra, tên view) — thứ tự các bước lọc
+STAGES = [
+    ("raw", "v_raw"),
+    ("drop anonymous", "v_logged"),
+    ("drop empty keyword", "v_nonempty"),
+    ("drop UI noise", "v_no_noise"),
+    ("drop exact duplicates", "v_clean"),
+]
+
+
+def build_views(con: duckdb.DuckDBPyConnection, data_dir: Path) -> None:
+    """Tạo chuỗi view [1] → [2]. View chỉ là query đặt tên, chưa tính gì."""
+    glob = str(data_dir / "raw" / "log_search" / "*" / "*.parquet")
+    noise = ", ".join(f"'{k}'" for k in UI_NOISE)
+
+    # [1] Đọc raw + lấy ngày từ tên folder
+    con.execute(f"""
+        CREATE OR REPLACE VIEW v_raw AS
+        SELECT *, regexp_extract(filename, '(\\d{{8}})/[^/]+$', 1) AS folder_date
+        FROM read_parquet('{glob}', filename = true)
+    """)
+
+    # [2a] Bỏ user ẩn danh
+    con.execute("""
+        CREATE OR REPLACE VIEW v_logged AS
+        SELECT * FROM v_raw WHERE user_id IS NOT NULL
+    """)
+
+    # [2b] Chuẩn hoá keyword, bỏ keyword rỗng
+    con.execute(f"""
+        CREATE OR REPLACE VIEW v_nonempty AS
+        SELECT * FROM (
+            SELECT *, {KW_NORM} AS keyword_norm, {KW_KEY} AS keyword_key
+            FROM v_logged
+        )
+        WHERE coalesce(keyword_key, '') <> ''
+    """)
+
+    # [2a] Bỏ text giao diện
+    con.execute(f"""
+        CREATE OR REPLACE VIEW v_no_noise AS
+        SELECT * FROM v_nonempty WHERE keyword_key NOT IN ({noise})
+    """)
+
+    # [2b] DISTINCT bản sao + [2c] parse event_ts
+    con.execute(f"""
+        CREATE OR REPLACE VIEW v_clean AS
+        WITH dedup AS (
+            SELECT DISTINCT eventID, datetime, user_id, keyword, category,
+                            folder_date, keyword_norm, keyword_key
+            FROM v_no_noise
+        ),
+        parsed AS (
+            SELECT *,
+                   strptime(folder_date, '%Y%m%d')::DATE AS event_date,
+                   {TS_PARSE}                            AS ts_raw
+            FROM dedup
+        )
+        SELECT user_id,
+               left(folder_date, 6) AS month,
+               event_date,
+               CASE WHEN abs(date_diff('day', event_date, ts_raw::DATE)) <= 1
+                    THEN ts_raw END AS event_ts,
+               keyword_key,
+               keyword_norm,
+               keyword,
+               category AS search_event,
+               eventID
+        FROM parsed
+    """)
+
+
+def assert_raw(con: duckdb.DuckDBPyConnection) -> None:
+    """Dừng ngay nếu nguồn có action lạ."""
+    bad = con.execute(
+        "SELECT COUNT(*) FROM v_raw WHERE action IS DISTINCT FROM 'search'"
+    ).fetchone()[0]
+    if bad:
+        raise ValueError(f"{bad:,} rows have action != 'search'")
+
+
+def log_counts(con: duckdb.DuckDBPyConnection) -> list[tuple[str, int]]:
+    """In số dòng sau mỗi bước lọc, trả về để notebook dùng lại."""
+    result, prev = [], None
+    for label, view in STAGES:
+        n = con.execute(f"SELECT COUNT(*) FROM {view}").fetchone()[0]
+        removed = "" if prev is None else f"-{prev - n:,}"
+        print(f"{label:<24}{n:>12,}{removed:>12}")
+        result.append((label, n))
+        prev = n
+
+    n_null_ts = con.execute(
+        "SELECT COUNT(*) FROM v_clean WHERE event_ts IS NULL"
+    ).fetchone()[0]
+    print(f"{'(event_ts NULL)':<24}{n_null_ts:>12,}")
+    return result
+
+
+def main() -> None:
+    data_dir = Path(os.getenv("DATA_DIR", "data"))
+    con = duckdb.connect()
+    build_views(con, data_dir)
+    assert_raw(con)
+    log_counts(con)
+
+
+if __name__ == "__main__":
+    main()
