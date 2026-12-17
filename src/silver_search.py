@@ -17,12 +17,14 @@ TS_PARSE = f"try_strptime({TS_CLEAN}, ['%Y-%m-%d %H:%M:%S.%f', '%Y-%m-%d %I:%M:%
 
 KW_NORM = "regexp_replace(trim(lower(nfc_normalize(keyword))), '\\s+', ' ', 'g')"
 KW_KEY = (
-    "trim(regexp_replace(regexp_replace("
+    "regexp_replace("
     "replace(strip_accents(keyword_norm), 'đ', 'd'), "
-    "'[[:punct:]]', ' ', 'g'), '\\s+', ' ', 'g'))"
+    "'[[:punct:]\\s]', '', 'g')"
 )
 
-UI_NOISE = ["tim kiem bang giong noi"]
+UI_NOISE = ["timkiembanggiongnoi"]
+BURST_GAP = "INTERVAL 120 SECOND"
+USER_ORDER = "PARTITION BY user_id, month ORDER BY event_ts NULLS LAST, eventID"
 
 # (nhãn in ra, tên view) — thứ tự các bước lọc
 STAGES = [
@@ -31,6 +33,7 @@ STAGES = [
     ("drop empty keyword", "v_nonempty"),
     ("drop UI noise", "v_no_noise"),
     ("drop exact duplicates", "v_clean"),
+    ("merge bursts", "v_bursts"),
 ]
 
 
@@ -94,13 +97,57 @@ def build_views(con: duckdb.DuckDBPyConnection, data_dir: Path) -> None:
                eventID
         FROM parsed
     """)
+    
+        # [3] Đánh cờ new_burst
+    con.execute(f"""
+        CREATE OR REPLACE VIEW v_flagged AS
+        WITH ordered AS (
+            SELECT *,
+                   lag(event_ts)    OVER ({USER_ORDER}) AS prev_ts,
+                   lag(keyword_key) OVER ({USER_ORDER}) AS prev_key
+            FROM v_clean
+        )
+        SELECT *,
+               CASE WHEN prev_ts IS NULL
+                      OR event_ts IS NULL
+                      OR event_ts - prev_ts > {BURST_GAP}
+                      OR NOT (contains(keyword_key, prev_key)
+                              OR contains(prev_key, keyword_key))
+                    THEN 1 ELSE 0 END AS new_burst
+        FROM ordered
+    """)
+
+    # [4a] Đánh số burst: cộng dồn new_burst
+    con.execute(f"""
+        CREATE OR REPLACE VIEW v_numbered AS
+        SELECT *,
+               SUM(new_burst) OVER ({USER_ORDER} ROWS UNBOUNDED PRECEDING) AS burst_id
+        FROM v_flagged
+    """)
+
+    # [4b] Mỗi burst giữ 1 dòng: keyword dài nhất, hoà thì mới nhất
+    con.execute("""
+        CREATE OR REPLACE VIEW v_bursts AS
+        SELECT user_id, month, event_date, event_ts,
+               keyword_key, keyword_norm, keyword,
+               search_event,
+               COUNT(*) OVER (PARTITION BY user_id, month, burst_id) AS n_events_merged,
+               eventID
+        FROM v_numbered
+        QUALIFY row_number() OVER (
+                    PARTITION BY user_id, month, burst_id
+                    ORDER BY length(keyword_key) DESC,
+                             event_ts DESC NULLS LAST,
+                             eventID DESC
+                ) = 1
+    """)
 
 
 def assert_raw(con: duckdb.DuckDBPyConnection) -> None:
     """Dừng ngay nếu nguồn có action lạ."""
     bad = con.execute(
         "SELECT COUNT(*) FROM v_raw WHERE action IS DISTINCT FROM 'search'"
-    ).fetchone()[0]
+    ).fetchall()[0][0]
     if bad:
         raise ValueError(f"{bad:,} rows have action != 'search'")
 
@@ -109,7 +156,7 @@ def log_counts(con: duckdb.DuckDBPyConnection) -> list[tuple[str, int]]:
     """In số dòng sau mỗi bước lọc, trả về để notebook dùng lại."""
     result, prev = [], None
     for label, view in STAGES:
-        n = con.execute(f"SELECT COUNT(*) FROM {view}").fetchone()[0]
+        n = con.execute(f"SELECT COUNT(*) FROM {view}").fetchall()[0][0]
         removed = "" if prev is None else f"-{prev - n:,}"
         print(f"{label:<24}{n:>12,}{removed:>12}")
         result.append((label, n))
@@ -117,7 +164,7 @@ def log_counts(con: duckdb.DuckDBPyConnection) -> list[tuple[str, int]]:
 
     n_null_ts = con.execute(
         "SELECT COUNT(*) FROM v_clean WHERE event_ts IS NULL"
-    ).fetchone()[0]
+    ).fetchall()[0][0]
     print(f"{'(event_ts NULL)':<24}{n_null_ts:>12,}")
     return result
 
