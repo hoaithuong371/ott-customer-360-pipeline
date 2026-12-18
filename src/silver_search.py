@@ -6,6 +6,9 @@ import os
 from pathlib import Path
 
 import duckdb
+import os
+import shutil
+from pathlib import Path
 
 # ── Biểu thức SQL dùng chung ─────────────────────────────────────────
 ARABIC = "٠١٢٣٤٥٦٧٨٩"
@@ -25,6 +28,7 @@ KW_KEY = (
 UI_NOISE = ["timkiembanggiongnoi"]
 BURST_GAP = "INTERVAL 120 SECOND"
 USER_ORDER = "PARTITION BY user_id, month ORDER BY event_ts NULLS LAST, eventID"
+EXPECTED_MONTHS = ["202206", "202207"]
 
 # (nhãn in ra, tên view) — thứ tự các bước lọc
 STAGES = [
@@ -168,13 +172,57 @@ def log_counts(con: duckdb.DuckDBPyConnection) -> list[tuple[str, int]]:
     print(f"{'(event_ts NULL)':<24}{n_null_ts:>12,}")
     return result
 
+def write_silver(con: duckdb.DuckDBPyConnection, data_dir: Path) -> Path:
+    """[5] Xoá bản cũ rồi ghi v_bursts ra parquet, chia thư mục theo tháng."""
+    out_dir = data_dir / "silver" / "search"
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+
+    con.execute(f"""
+        COPY (
+            SELECT * FROM v_bursts
+            ORDER BY user_id, month, event_ts NULLS LAST, eventID
+        )
+        TO '{out_dir}' (FORMAT parquet, PARTITION_BY (month))
+    """)
+    return out_dir
+
+
+def check_silver(con: duckdb.DuckDBPyConnection, out_dir: Path, expected_rows: int) -> None:
+    """[6] Đọc lại file vừa ghi, sai điều kiện nào thì dừng."""
+    n, n_null_user, n_empty_key, months = con.execute(f"""
+        SELECT COUNT(*),
+               COUNT_IF(user_id IS NULL),
+               COUNT_IF(coalesce(keyword_key, '') = ''),
+               list(DISTINCT month ORDER BY month)
+        FROM read_parquet('{out_dir}/*/*.parquet',
+                          hive_partitioning = true,
+                          hive_types_autocast = false)
+    """).fetchone()
+
+    problems = []
+    if n != expected_rows:
+        problems.append(f"row count {n:,} != expected {expected_rows:,}")
+    if n_null_user:
+        problems.append(f"{n_null_user:,} rows with NULL user_id")
+    if n_empty_key:
+        problems.append(f"{n_empty_key:,} rows with empty keyword_key")
+    if months != EXPECTED_MONTHS:
+        problems.append(f"months {months} != {EXPECTED_MONTHS}")
+
+    if problems:
+        raise ValueError("Silver check failed:\n- " + "\n- ".join(problems))
+    print(f"Silver OK: {n:,} rows, months {months}")
+
 
 def main() -> None:
     data_dir = Path(os.getenv("DATA_DIR", "data"))
     con = duckdb.connect()
     build_views(con, data_dir)
     assert_raw(con)
-    log_counts(con)
+    counts = log_counts(con)
+    out_dir = write_silver(con, data_dir)
+    check_silver(con, out_dir, expected_rows=counts[-1][1])
 
 
 if __name__ == "__main__":
